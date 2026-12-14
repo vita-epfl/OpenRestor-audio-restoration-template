@@ -26,11 +26,7 @@ def safe_input(root: Path, relative: str) -> Path:
     return resolved
 
 
-def main() -> None:
-    manifest = Path(os.environ.get("OPENRESTOR_INPUT_MANIFEST", "/input/degraded/index.jsonl"))
-    input_root = Path(os.environ.get("OPENRESTOR_INPUT_ROOT", "/input/degraded/audio"))
-    output_root = Path(os.environ.get("OPENRESTOR_OUTPUT_ROOT", "/output/audio"))
-    output_manifest = Path(os.environ.get("OPENRESTOR_OUTPUT_MANIFEST", "/output/restoration_outputs.jsonl"))
+def run_inference(manifest: Path, input_root: Path, output_root: Path, output_manifest: Path) -> None:
     output_root.mkdir(parents=True, exist_ok=True)
     output_manifest.parent.mkdir(parents=True, exist_ok=True)
     seen: set[str] = set()
@@ -70,6 +66,14 @@ def main() -> None:
     if count == 0:
         raise ValueError("Input manifest contains no items")
     print(f"Wrote {count} restored item(s) to {output_manifest}")
+
+
+def main() -> None:
+    manifest = Path(os.environ.get("OPENRESTOR_INPUT_MANIFEST", "/input/degraded/index.jsonl"))
+    input_root = Path(os.environ.get("OPENRESTOR_INPUT_ROOT", "/input/degraded/audio"))
+    output_root = Path(os.environ.get("OPENRESTOR_OUTPUT_ROOT", "/output/audio"))
+    output_manifest = Path(os.environ.get("OPENRESTOR_OUTPUT_MANIFEST", "/output/restoration_outputs.jsonl"))
+    run_inference(manifest, input_root, output_root, output_manifest)
 
 
 if __name__ == "__main__":
