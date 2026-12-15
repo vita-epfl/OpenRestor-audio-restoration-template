@@ -21,18 +21,21 @@ With the degraded and clean Train archives installed, use the same profile:
 python local_evaluation.py --config benchmark.toml --split train
 ```
 
-This writes `training_pairs.jsonl` with the clean and degraded WAV paths and `model_metadata` for each pair. Use those metadata in your own training loader. The runner supplies the class in `model_metadata` and through the inference hook only for Simple Informed. Simple Blind runs still select one class and preserve the official clip IDs. The template prepares input pairs and leaves training to your code.
+This writes `training_pairs.jsonl` with the clean and degraded WAV paths and `model_metadata` for each pair. Use those metadata in your own training loader. The runner supplies the class in `model_metadata` and through the inference hook only for Simple Informed. Simple Blind runs still select one class and preserve the official clip IDs. For Simple Blind, keep the same inference system across classes and do not route by the known class; the class selects the data to report. The template prepares input pairs and leaves training to your code.
 
 ## Prepare a synthetic submission
 
 Download the degraded **Test** archives and the degraded and matching clean
 **Evaluation** archives into the same launcher dataset directory. Install the
-matching [OpenRestor scorer](https://github.com/vita-epfl/OpenRestor) in the same
-Python environment:
+matching [OpenRestor scorer](https://github.com/vita-epfl/OpenRestor) with linked
+submission support in the same Python environment. The pinned install requires Git:
 
 ```bash
-python -m pip install "git+https://github.com/vita-epfl/OpenRestor.git@ff9eecabdb07cde2d307364ed830c0eab6d74edb"
+python -m pip install -r requirements.txt
+python -m pip install "openrestor @ git+https://github.com/vita-epfl/OpenRestor.git@ff9eecabdb07cde2d307364ed830c0eab6d74edb"
 ```
+
+[Source code for this scorer revision](https://github.com/vita-epfl/OpenRestor/tree/ff9eecabdb07cde2d307364ed830c0eab6d74edb)
 
 Connect your model and weights in `model.py` through the existing `restore` hook.
 If you set `checkpoint` in the profile, read its path from the
@@ -56,7 +59,7 @@ Set `--output` to keep additional runs for the same track and class. With TAR
 inputs, allow about 50 GB of additional space for extracted audio, restorations
 and the final ZIP.
 
-If you already have inference outputs, [the scorer's submission commands](https://github.com/vita-epfl/OpenRestor/blob/main/docs/local_evaluation_protocol.md)
+If you already have inference outputs, [the scorer's submission commands](https://github.com/vita-epfl/OpenRestor/blob/ff9eecabdb07cde2d307364ed830c0eab6d74edb/docs/local_evaluation_protocol.md)
 can export metrics from your output manifest and check an existing ZIP and JSON.
 
 ## Run a published synthetic split
@@ -71,7 +74,7 @@ Use a dedicated output folder for each run. The restored WAVs and `restoration_o
 
 ## Run Live Real
 
-Use the [Live Real instructions](https://vita-epfl.github.io/openrestor-site-mockup/#dataset/3) to reconstruct the selected split. Pass the output folder containing `clips/` as the dataset root, and pass the same downloaded manifest.
+Use the [Live Real instructions](https://vita-epfl.github.io/openrestor-site-mockup/designs/datasets.html#ds-live) to reconstruct the selected split. Pass the output folder containing `clips/` as the dataset root, and pass the same downloaded manifest.
 
 ```bash
 python local_evaluation.py --dataset-root ./live-real-test --track live-real --split test --live-manifest ./test.jsonl --output outputs/live-test
