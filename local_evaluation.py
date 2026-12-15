@@ -8,8 +8,10 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tarfile
 from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from run_inference import run_inference
@@ -20,6 +22,7 @@ TRACKS = {
     "multiple-blind": "multiple-blind",
     "live-real": "live-real",
 }
+EXPECTED_COUNTS = {"test": 100, "evaluation": 2389}
 
 
 def split_rows(root: Path, prefix: tuple[str, ...], output: Path, selected_ids=None):
@@ -128,13 +131,15 @@ def prepare(root: Path, track: str, split: str, degradation: str | None, output:
     return inputs, clean_ids
 
 
-def run(args):
+def run(args, submission_dir=None):
     root, output = args.dataset_root.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
     inputs, clean_ids = prepare(
         root, args.track, args.split, args.degradation_class, output, args.live_manifest
     )
-    required_count = {"test": 100, "evaluation": 500 if args.live_manifest else 2389}.get(args.split)
+    required_count = EXPECTED_COUNTS.get(args.split)
+    if args.live_manifest and args.split == "evaluation":
+        required_count = 500
     if required_count and len(inputs) != required_count:
         raise ValueError(f"{args.split.capitalize()} requires {required_count} clips, got {len(inputs)}")
     restored_manifest = output / "restoration_outputs.jsonl"
@@ -148,12 +153,14 @@ def run(args):
     run_inference(manifest, input_root, output / "restored", restored_manifest)
 
     if args.split == "test":
-        with ZipFile(output / "restored-test.zip", "w", ZIP_DEFLATED) as bundle:
+        zip_path = (submission_dir / "restored_test.zip" if submission_dir is not None
+                    else output / "restored-test.zip")
+        with ZipFile(zip_path, "w", ZIP_DEFLATED) as bundle:
             for line in restored_manifest.read_text(encoding="utf-8").splitlines():
                 row = json.loads(line)
                 bundle.write(output / row["restored_audio_path"], row["id"] + ".wav")
 
-    if args.metrics_config:
+    if args.metrics_config or (submission_dir is not None and args.split == "evaluation"):
         wanted = set(clean_ids.values())
         clean = {}
         for row, audio in split_rows(root, ("clean", args.split), output / "inputs", wanted):
@@ -175,30 +182,91 @@ def run(args):
             })
         scoring_manifest = output / "scoring_inputs.jsonl"
         write_manifest(scoring_manifest, scoring)
-        subprocess.run(
-            [
-                "openrestor-score", "score",
+        scoring_args = [
+            "--degraded-root", str(input_root),
+            "--clean-root", str(root),
+            "--restored-manifest", str(restored_manifest),
+        ]
+        if submission_dir is None:
+            subprocess.run([
+                "openrestor-score", "score", *scoring_args,
                 "--degraded-manifest", str(scoring_manifest),
-                "--degraded-root", str(input_root),
-                "--clean-root", str(root),
-                "--restored-manifest", str(restored_manifest),
                 "--config", str(args.metrics_config.resolve()),
                 "--output-dir", str(output / "metrics"),
-            ],
-            check=True,
-        )
+            ], check=True)
+        else:
+            scorer(
+                "score-submission", *track_args(args), *scoring_args,
+                "--evaluation-manifest", str(scoring_manifest),
+                "--output", str(submission_dir),
+            )
+    return manifest
+
+
+def track_args(args):
+    flags = ["--track", args.track]
+    if args.degradation_class:
+        flags += ["--degradation-class", args.degradation_class]
+    return flags
+
+
+def scorer(*command, stdout=None):
+    subprocess.run(
+        [sys.executable, "-m", "openrestor.metrics.cli", *command], check=True, stdout=stdout
+    )
+
+
+def run_submission(args):
+    output = args.output.resolve()
+    destination = output / "upload"
+    try:
+        scorer("score-submission", "--help", stdout=subprocess.DEVNULL)
+    except subprocess.CalledProcessError as error:
+        raise ValueError(
+            "Install the OpenRestor scorer with submission support in this Python environment."
+        ) from error
+    output.mkdir(parents=True, exist_ok=True)
+    lock = output / ".submission-in-progress"
+    try:
+        lock.mkdir()
+    except FileExistsError as error:
+        raise ValueError(f"Another run uses {output}. Choose a separate --output folder.") from error
+    try:
+        if destination.exists():
+            raise FileExistsError(f"{destination} already exists. Choose a new --output folder.")
+        with TemporaryDirectory(prefix=".submission-", dir=output) as staging:
+            directory = Path(staging)
+            test = argparse.Namespace(**{**vars(args), "split": "test", "output": output / "test"})
+            evaluation = argparse.Namespace(
+                **{**vars(args), "split": "evaluation", "output": output / "evaluation"}
+            )
+            test_manifest = run(test, submission_dir=directory)
+            evaluation_manifest = run(evaluation, submission_dir=directory)
+            scorer(
+                "validate-submission", *track_args(args),
+                "--test-manifest", str(test_manifest),
+                "--evaluation-manifest", str(evaluation_manifest),
+                "--submission", str(directory),
+            )
+            directory.rename(destination)
+    finally:
+        lock.rmdir()
+    print(f"Submission files: {destination}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-root", type=Path, required=True)
     parser.add_argument("--track", choices=TRACKS, required=True)
-    parser.add_argument("--split", choices=("test", "evaluation", "validation"), required=True)
+    parser.add_argument(
+        "--split", choices=("submission", "test", "evaluation", "validation"), default="submission"
+    )
     parser.add_argument("--degradation-class")
-    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--output", type=Path, help="Defaults to outputs/<split>.")
     parser.add_argument("--metrics-config", type=Path, help="OpenRestor YAML config for paired evaluation")
     parser.add_argument("--live-manifest", type=Path, help="Published Live Real Test or Evaluation manifest.")
     args = parser.parse_args()
+    args.output = args.output or Path("outputs") / args.split
     is_simple = TRACKS[args.track] == "simple"
     if is_simple != bool(args.degradation_class):
         parser.error("--degradation-class is required for Simple and omitted for Multiple Blind")
@@ -206,11 +274,17 @@ def main():
         parser.error("Invalid degradation class")
     if (args.track == "live-real") != bool(args.live_manifest):
         parser.error("--live-manifest is required for Live Real and omitted for synthetic tracks")
-    if args.live_manifest and (args.split == "validation" or args.metrics_config):
+    if args.live_manifest and (args.split not in {"test", "evaluation"} or args.metrics_config):
         parser.error("Live Real supports Test and Evaluation inference without paired metrics")
-    if args.metrics_config and args.split == "test":
+    if args.metrics_config and args.split in {"test", "submission"}:
         parser.error("Use Evaluation or Validation for paired metrics")
-    run(args)
+    try:
+        if args.split == "submission":
+            run_submission(args)
+        else:
+            run(args)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        parser.exit(1, f"{error}\n")
 
 
 if __name__ == "__main__":
