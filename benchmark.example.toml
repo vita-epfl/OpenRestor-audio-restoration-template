@@ -1,0 +1,5 @@
+track = "simple-blind"
+degradation_class = "noise"
+dataset_root = "./synthetic-simple"
+output_root = "./outputs"
+# checkpoint = "./weights/model.pt"

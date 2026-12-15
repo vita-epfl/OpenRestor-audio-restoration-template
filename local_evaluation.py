@@ -12,9 +12,10 @@ import sys
 import tarfile
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
+from uuid import uuid4
 from zipfile import ZIP_DEFLATED, ZipFile
 
-from run_inference import run_inference
+from run_config import load_run_config
 
 TRACKS = {
     "simple-informed": "simple",
@@ -131,9 +132,41 @@ def prepare(root: Path, track: str, split: str, degradation: str | None, output:
     return inputs, clean_ids
 
 
-def run(args, submission_dir=None):
+def prepare_training_pairs(root, output, input_root, inputs, clean_ids):
+    clean = {}
+    for row, audio in split_rows(root, ("clean", "train"), output / "inputs", set(clean_ids.values())):
+        if row["id"] in clean:
+            raise ValueError(f"Duplicate clean clip ID: {row['id']}")
+        clean[row["id"]] = audio
+    pairs = []
+    for row in inputs:
+        item_id = row["id"]
+        if clean_ids[item_id] not in clean:
+            raise ValueError(f"No matching clean reference for {item_id}")
+        pairs.append({
+            "id": item_id,
+            "degraded_path": str(input_root / row["degraded_path"]),
+            "clean_path": str(clean[clean_ids[item_id]]),
+            "model_metadata": {key: value for key, value in row.items() if key != "degraded_path"},
+        })
+    manifest = output / "training_pairs.jsonl"
+    write_manifest(manifest, pairs)
+    print(f"Training pairs: {manifest}", flush=True)
+    return manifest
+
+
+def run(args, submission_dir=None, run_context=None):
     root, output = args.dataset_root.resolve(), args.output.resolve()
     output.mkdir(parents=True, exist_ok=True)
+    scope = {"track": args.track, "degradation_class": args.degradation_class, "split": args.split}
+    scope_path = output / "run_profile.json"
+    try:
+        with scope_path.open("x", encoding="utf-8") as stream:
+            json.dump(scope, stream, indent=2)
+            stream.write("\n")
+    except FileExistsError:
+        if json.loads(scope_path.read_text(encoding="utf-8")) != scope:
+            raise ValueError(f"{output} is assigned to another track, class or split. Choose a new output folder.")
     inputs, clean_ids = prepare(
         root, args.track, args.split, args.degradation_class, output, args.live_manifest
     )
@@ -150,12 +183,21 @@ def run(args, submission_dir=None):
         row["degraded_path"] = row["degraded_path"].relative_to(input_root).as_posix()
     manifest = output / "inference_inputs.jsonl"
     write_manifest(manifest, inputs)
+    if args.split == "train":
+        return prepare_training_pairs(root, output, input_root, inputs, clean_ids)
+
+    from run_inference import run_inference
+
     run_inference(manifest, input_root, output / "restored", restored_manifest)
 
     if args.split == "test":
         zip_path = (submission_dir / "restored_test.zip" if submission_dir is not None
                     else output / "restored-test.zip")
         with ZipFile(zip_path, "w", ZIP_DEFLATED) as bundle:
+            if run_context is not None:
+                bundle.writestr("submission_manifest.json", json.dumps({
+                    **run_context, "schema_version": 1, "split": "test",
+                }))
             for line in restored_manifest.read_text(encoding="utf-8").splitlines():
                 row = json.loads(line)
                 bundle.write(output / row["restored_audio_path"], row["id"] + ".wav")
@@ -216,15 +258,34 @@ def scorer(*command, stdout=None):
     )
 
 
+def file_sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def model_sha256(checkpoint):
+    components = [file_sha256(Path(__file__).with_name("model.py"))]
+    if checkpoint:
+        components.append(file_sha256(checkpoint))
+    return hashlib.sha256(" ".join(components).encode("ascii")).hexdigest()
+
+
 def run_submission(args):
     output = args.output.resolve()
     destination = output / "upload"
     try:
-        scorer("score-submission", "--help", stdout=subprocess.DEVNULL)
-    except subprocess.CalledProcessError as error:
+        from openrestor.metrics.submission import RELEASE, TEST_RECEIPT
+    except ImportError as error:
         raise ValueError(
-            "Install the OpenRestor scorer with submission support in this Python environment."
+            "Install the OpenRestor scorer with linked submission support in this Python environment."
         ) from error
+    if TEST_RECEIPT != "submission_manifest.json":
+        raise ValueError("The scorer uses an unsupported Test manifest format.")
+    checkpoint = getattr(args, "checkpoint", None)
+    run_context = {
+        "run_id": uuid4().hex, "track": args.track, "degradation_class": args.degradation_class,
+        "data_release": RELEASE, "model_sha256": model_sha256(checkpoint),
+    }
     output.mkdir(parents=True, exist_ok=True)
     lock = output / ".submission-in-progress"
     try:
@@ -240,8 +301,17 @@ def run_submission(args):
             evaluation = argparse.Namespace(
                 **{**vars(args), "split": "evaluation", "output": output / "evaluation"}
             )
-            test_manifest = run(test, submission_dir=directory)
+            test_manifest = run(test, submission_dir=directory, run_context=run_context)
             evaluation_manifest = run(evaluation, submission_dir=directory)
+            if model_sha256(checkpoint) != run_context["model_sha256"]:
+                raise ValueError("The model adapter or checkpoint changed during the submission run.")
+            metrics = directory / "evaluation_metrics.json"
+            report = json.loads(metrics.read_text(encoding="utf-8"))
+            for key in ("track", "degradation_class", "data_release"):
+                if report.get(key) != run_context[key]:
+                    raise ValueError(f"The Evaluation report has a different {key} from the Test run.")
+            report.update(run_context, test_zip_sha256=file_sha256(directory / "restored_test.zip"))
+            metrics.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
             scorer(
                 "validate-submission", *track_args(args),
                 "--test-manifest", str(test_manifest),
@@ -256,17 +326,32 @@ def run_submission(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset-root", type=Path, required=True)
-    parser.add_argument("--track", choices=TRACKS, required=True)
+    parser.add_argument("--config", type=Path, help="Shared benchmark TOML profile")
+    parser.add_argument("--dataset-root", type=Path)
+    parser.add_argument("--track", choices=TRACKS)
     parser.add_argument(
-        "--split", choices=("submission", "test", "evaluation", "validation"), default="submission"
+        "--split", choices=("submission", "train", "validation", "test", "evaluation"), default="submission"
     )
     parser.add_argument("--degradation-class")
-    parser.add_argument("--output", type=Path, help="Defaults to outputs/<split>.")
+    parser.add_argument("--output", type=Path, help="Override the output folder for this command.")
     parser.add_argument("--metrics-config", type=Path, help="OpenRestor YAML config for paired evaluation")
     parser.add_argument("--live-manifest", type=Path, help="Published Live Real Test or Evaluation manifest.")
     args = parser.parse_args()
-    args.output = args.output or Path("outputs") / args.split
+    args.checkpoint = None
+    profile = None
+    if args.config:
+        keys = ("dataset_root", "track", "degradation_class", "live_manifest")
+        if any(getattr(args, key) is not None for key in keys):
+            parser.error("Set the dataset, track, class and Live Real manifest only in the shared profile.")
+        try:
+            profile = load_run_config(args.config)
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        for key in keys:
+            setattr(args, key, profile.get(key))
+        args.checkpoint = profile.get("checkpoint")
+    if args.track not in TRACKS or args.dataset_root is None:
+        parser.error("Provide a shared --config or supply --dataset-root and --track.")
     is_simple = TRACKS[args.track] == "simple"
     if is_simple != bool(args.degradation_class):
         parser.error("--degradation-class is required for Simple and omitted for Multiple Blind")
@@ -276,8 +361,17 @@ def main():
         parser.error("--live-manifest is required for Live Real and omitted for synthetic tracks")
     if args.live_manifest and (args.split not in {"test", "evaluation"} or args.metrics_config):
         parser.error("Live Real supports Test and Evaluation inference without paired metrics")
-    if args.metrics_config and args.split in {"test", "submission"}:
+    if args.metrics_config and args.split in {"train", "test", "submission"}:
         parser.error("Use Evaluation or Validation for paired metrics")
+    if profile:
+        group = profile.get("output_root", args.config.resolve().parent / "outputs")
+        args.output = args.output or group / args.track / (args.degradation_class or "all") / args.split
+    else:
+        args.output = args.output or Path("outputs") / args.split
+    if args.checkpoint and args.split != "train":
+        if not args.checkpoint.is_file():
+            parser.error(f"Checkpoint file not found: {args.checkpoint}")
+        os.environ["OPENRESTOR_CHECKPOINT"] = str(args.checkpoint)
     try:
         if args.split == "submission":
             run_submission(args)
