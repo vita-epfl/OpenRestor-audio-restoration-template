@@ -32,10 +32,10 @@ submission support in the same Python environment. The pinned install requires G
 
 ```bash
 python -m pip install -r requirements.txt
-python -m pip install "openrestor @ git+https://github.com/vita-epfl/OpenRestor.git@ff9eecabdb07cde2d307364ed830c0eab6d74edb"
+python -m pip install "openrestor @ git+https://github.com/vita-epfl/OpenRestor.git@2e6ad1f9a2e884dd970685288cedb5d0005388ba"
 ```
 
-[Source code for this scorer revision](https://github.com/vita-epfl/OpenRestor/tree/ff9eecabdb07cde2d307364ed830c0eab6d74edb)
+[Source code for this scorer revision](https://github.com/vita-epfl/OpenRestor/tree/2e6ad1f9a2e884dd970685288cedb5d0005388ba)
 
 Connect your model and weights in `model.py` through the existing `restore` hook.
 If you set `checkpoint` in the profile, read its path from the
@@ -55,11 +55,56 @@ class. The ZIP manifest and the report share a run ID and an adapter fingerprint
 covering `model.py` and the declared checkpoint. The report also records the
 checksum of the exact ZIP.
 
+### Choose one class or the whole Synthetic Simple dataset
+
+Keep the choice in the same `benchmark.toml` used for training preparation,
+inference and evaluation.
+
+| Profile setting | What the runner processes | What to upload |
+| --- | --- | --- |
+| `degradation_class = "noise"` | Noise only | That class's `upload/restored_test.zip` and `upload/evaluation_metrics.json` |
+| `degradation_class = "all"` | All 19 degradation classes on the selected Simple track | One `submission.zip` containing every class export |
+
+For the complete dataset, change the existing setting and run the same command.
+
+```bash
+# benchmark.toml
+# track = "simple-blind"
+# degradation_class = "all"
+python local_evaluation.py --config benchmark.toml
+```
+
+With the example output root, the package is
+`outputs/simple-blind/all/submission/submission.zip`. It contains 19 class folders,
+each with its own Test ZIP, Evaluation JSON, unique run ID and linked checksum.
+Each class covers 100 Test clips and 2,389 Evaluation clips. Select
+**Submission package ZIP** when creating or updating a card on the site.
+The uploader detects the track and all classes.
+
+You can also upload any individual class from
+`outputs/simple-blind/all/submission/CLASS/upload/`, or select several export
+folders. Add them to the same model version and track. Updating an existing class
+replaces that class's previous result. Overall becomes available once all 19
+classes have complete, comparable results.
+
+All-class runs use 19 times the source coverage and require all corresponding
+degraded archives plus the shared clean Evaluation data. Classes run sequentially.
+Completed class exports are validated and reused when you rerun the same command
+after an interruption. A changed adapter or checkpoint requires a new output folder.
+For Simple Blind, all classes use the same adapter and checkpoint fingerprint.
+The class is supplied to the model only in Simple Informed.
+
+The same `"all"` setting also prepares all Train classes or runs all classes for
+`--split validation`, `test` or `evaluation`. The combined submission ZIP is
+produced by the default `--split submission` command.
+Synthetic Multiple Blind already has one combined-degradation set and one export.
+Omit `degradation_class` for that track. Live Real keeps its separate inference flow.
+
 Set `--output` to keep additional runs for the same track and class. With TAR
 inputs, allow about 50 GB of additional space for extracted audio, restorations
 and the final ZIP.
 
-If you already have inference outputs, [the scorer's submission commands](https://github.com/vita-epfl/OpenRestor/blob/ff9eecabdb07cde2d307364ed830c0eab6d74edb/docs/local_evaluation_protocol.md)
+If you already have inference outputs, [the scorer's submission commands](https://github.com/vita-epfl/OpenRestor/blob/2e6ad1f9a2e884dd970685288cedb5d0005388ba/docs/local_evaluation_protocol.md)
 can export metrics from your output manifest and check an existing ZIP and JSON.
 
 ## Run a published synthetic split
