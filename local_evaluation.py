@@ -224,6 +224,10 @@ def run(args, submission_dir=None, run_context=None):
             })
         scoring_manifest = output / "scoring_inputs.jsonl"
         write_manifest(scoring_manifest, scoring)
+        (output / "scoring_context.json").write_text(json.dumps({
+            "track": args.track, "degradation_class": args.degradation_class,
+            "degraded_root": str(input_root), "clean_root": str(root),
+        }, indent=2) + "\n", encoding="utf-8")
         scoring_args = [
             "--degraded-root", str(input_root),
             "--clean-root", str(root),
@@ -324,6 +328,59 @@ def run_submission(args):
     print(f"Submission files: {destination}")
 
 
+def run_all_classes(args):
+    try:
+        from openrestor.metrics.submission import SIMPLE_CLASSES
+        from openrestor.metrics.submission_batch import bundle_submissions
+    except ImportError as error:
+        raise ValueError("Install the scorer revision pinned in the README for all-class runs.") from error
+    output = args.output.resolve()
+    output.mkdir(parents=True, exist_ok=True)
+    lock = output / ".all-classes-in-progress"
+    try:
+        lock.mkdir()
+    except FileExistsError as error:
+        raise ValueError(f"Another all-class run uses {output}.") from error
+    try:
+        if (output / "submission.zip").exists():
+            raise FileExistsError(f"{output / 'submission.zip'} already exists. Choose a new --output.")
+        checkpoint = getattr(args, "checkpoint", None)
+        fingerprint = None if args.split == "train" else model_sha256(checkpoint)
+        for index, cls in enumerate(SIMPLE_CLASSES, 1):
+            print(f"Class {index}/{len(SIMPLE_CLASSES)}: {cls}", flush=True)
+            child = argparse.Namespace(**{
+                **vars(args), "degradation_class": cls, "output": output / cls,
+            })
+            upload = child.output / "upload"
+            if args.split == "submission" and upload.exists():
+                report = json.loads((upload / "evaluation_metrics.json").read_text())
+                if (report.get("track") != args.track or report.get("degradation_class") != cls
+                        or report.get("model_sha256") != fingerprint):
+                    raise ValueError(f"{upload} belongs to a different model or track.")
+                scorer(
+                    "validate-submission", *track_args(child),
+                    "--test-manifest", str(child.output / "test/inference_inputs.jsonl"),
+                    "--evaluation-manifest", str(child.output / "evaluation/scoring_inputs.jsonl"),
+                    "--submission", str(upload),
+                )
+                print(f"Reusing validated export: {upload}", flush=True)
+            elif args.split == "submission":
+                run_submission(child)
+            else:
+                run(child)
+            if args.split == "submission":
+                report = json.loads((upload / "evaluation_metrics.json").read_text())
+                if report.get("model_sha256") != fingerprint:
+                    raise ValueError("The model adapter or checkpoint changed during the all-class run.")
+            elif args.split != "train" and model_sha256(checkpoint) != fingerprint:
+                raise ValueError("The model adapter or checkpoint changed during the all-class run.")
+        if args.split == "submission":
+            bundle_submissions(output, output / "submission.zip", args.track)
+            print("Upload submission.zip for all classes, or an individual class's upload files.")
+    finally:
+        lock.rmdir()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="Shared benchmark TOML profile")
@@ -332,7 +389,7 @@ def main():
     parser.add_argument(
         "--split", choices=("submission", "train", "validation", "test", "evaluation"), default="submission"
     )
-    parser.add_argument("--degradation-class")
+    parser.add_argument("--degradation-class", help="One Simple class slug, or all for all 19 classes")
     parser.add_argument("--output", type=Path, help="Override the output folder for this command.")
     parser.add_argument("--metrics-config", type=Path, help="OpenRestor YAML config for paired evaluation")
     parser.add_argument("--live-manifest", type=Path, help="Published Live Real Test or Evaluation manifest.")
@@ -373,7 +430,9 @@ def main():
             parser.error(f"Checkpoint file not found: {args.checkpoint}")
         os.environ["OPENRESTOR_CHECKPOINT"] = str(args.checkpoint)
     try:
-        if args.split == "submission":
+        if args.degradation_class == "all":
+            run_all_classes(args)
+        elif args.split == "submission":
             run_submission(args)
         else:
             run(args)

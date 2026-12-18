@@ -1,5 +1,6 @@
 track = "simple-blind"
 degradation_class = "noise"
+# Use "all" instead of "noise" to run every Synthetic Simple degradation class.
 dataset_root = "./synthetic-simple"
 output_root = "./outputs"
 # checkpoint = "./weights/model.pt"
